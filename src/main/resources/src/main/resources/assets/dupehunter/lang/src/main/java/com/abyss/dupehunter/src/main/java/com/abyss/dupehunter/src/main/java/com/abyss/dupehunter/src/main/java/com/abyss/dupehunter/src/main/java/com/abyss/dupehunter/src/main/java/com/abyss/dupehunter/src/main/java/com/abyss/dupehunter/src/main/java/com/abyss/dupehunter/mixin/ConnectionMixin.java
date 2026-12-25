@@ -2,6 +2,7 @@ package com.abyss.dupehunter.mixin;
 
 import com.abyss.dupehunter.DesyncProber;
 import net.minecraft.network.Connection;
+import net.minecraft.network.PacketSendListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
@@ -13,8 +14,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(Connection.class)
 public class ConnectionMixin {
 
-    @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;)V", at = @At("HEAD"), cancellable = true)
-    private void onSend(Packet<?> packet, CallbackInfo ci) {
+    @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketSendListener;)V",
+            at = @At("HEAD"), cancellable = true)
+    private void onSend(Packet<?> packet, PacketSendListener listener, CallbackInfo ci) {
         if (DesyncProber.dropClose && packet instanceof ServerboundContainerClosePacket) {
             ci.cancel();
             return;
@@ -30,7 +32,7 @@ public class ConnectionMixin {
             DesyncProber.burstRemaining = 0;
             Connection self = (Connection) (Object) this;
             for (int i = 0; i < n; i++) {
-                self.send(use, null);
+                self.send(use, listener);
             }
         }
     }
