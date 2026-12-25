@@ -1,0 +1,9 @@
+{
+  "key.dupehunter.scan": "Full Scan",
+  "key.dupehunter.probe": "Run Desync Probes",
+  "key.dupehunter.forceop": "ForceOP Surface Probe",
+  "key.dupehunter.auto": "Toggle Auto-Loop",
+  "key.dupehunter.report": "Dump Report",
+  "key.dupehunter.stop": "Stop",
+  "category.dupehunter": "DupeHunter"
+}
