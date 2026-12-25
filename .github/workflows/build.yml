@@ -11,6 +11,748 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Write Clean Source Tree
+        run: |
+          set -euo pipefail
+          rm -rf src/main/java src/main/resources/src
+
+          mkdir -p src/main/java/com/abyss/dupehunter/mixin
+          mkdir -p src/main/resources/assets/dupehunter/lang
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+          minecraft_version=1.21.11
+          loader_version=0.16.14
+          loom_version=1.10-SNAPSHOT
+          mod_version=1.0.0
+          maven_group=com.abyss.dupehunter
+          archives_base_name=dupehunter
+          fabric_version=0.141.7+1.21.11
+          EOF
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'dupehunter'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version "${loom_version}"
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+          base { archivesName = project.archives_base_name }
+
+          repositories {
+              maven { url 'https://maven.fabricmc.net/' }
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          loom {
+              mixin {
+                  defaultRefmapName = "dupehunter.refmap.json"
+              }
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+
+          tasks.withType(JavaCompile).configureEach { it.options.release = 21 }
+          java { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "dupehunter",
+            "version": "${version}",
+            "name": "DupeHunter",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.abyss.dupehunter.DupeHunterClient"]
+            },
+            "mixins": ["dupehunter.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": "~1.21.11",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > src/main/resources/dupehunter.mixins.json <<'EOF'
+          {
+            "required": true,
+            "package": "com.abyss.dupehunter.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "refmap": "dupehunter.refmap.json",
+            "client": ["ConnectionMixin", "ClientPacketListenerMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+
+          cat > src/main/resources/assets/dupehunter/lang/en_us.json <<'EOF'
+          {
+            "key.dupehunter.scan": "Full Scan",
+            "key.dupehunter.probe": "Run Desync Probes",
+            "key.dupehunter.forceop": "ForceOP Surface Probe",
+            "key.dupehunter.auto": "Toggle Auto-Loop",
+            "key.dupehunter.report": "Dump Report",
+            "key.dupehunter.stop": "Stop",
+            "key.category.dupehunter.main": "DupeHunter"
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/Config.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public class Config {
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static final Path PATH = FabricLoader.getInstance().getConfigDir().resolve("dupehunter.json");
+              private static Config instance = new Config();
+
+              public int burstCount = 3;
+              public int clickGapTicks = 1;
+              public int waitAfterProbeTicks = 10;
+              public int confirmSlot = 0;
+              public boolean autoLoop = false;
+              public int maxAutoCycles = 5;
+              public int autoCycleDelayTicks = 20;
+
+              public static Config get() { return instance; }
+
+              public static void load() {
+                  try {
+                      if (Files.exists(PATH)) {
+                          instance = GSON.fromJson(Files.readString(PATH), Config.class);
+                          if (instance == null) instance = new Config();
+                      } else save();
+                  } catch (Exception e) { instance = new Config(); }
+              }
+
+              public static void save() {
+                  try {
+                      Files.createDirectories(PATH.getParent());
+                      Files.writeString(PATH, GSON.toJson(instance));
+                  } catch (Exception ignored) {}
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/Ticker.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import java.util.ArrayDeque;
+          import java.util.Queue;
+
+          public class Ticker {
+              private record Scheduled(int at, Runnable r) {}
+              private static final Queue<Scheduled> queue = new ArrayDeque<>();
+              private static int tick;
+
+              public static void schedule(Runnable r, int delay) {
+                  queue.add(new Scheduled(tick + Math.max(0, delay), r));
+              }
+
+              public static void tick() {
+                  tick++;
+                  while (!queue.isEmpty() && queue.peek().at() <= tick) {
+                      queue.poll().r().run();
+                  }
+              }
+
+              public static void clear() { queue.clear(); }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/ServerFingerprint.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import com.mojang.brigadier.CommandDispatcher;
+          import com.mojang.brigadier.tree.CommandNode;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.commands.SharedSuggestionProvider;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class ServerFingerprint {
+              public static String serverIp = "";
+              public static String version = "";
+              public static final List<String> plugins = new ArrayList<>();
+              public static final List<String> commands = new ArrayList<>();
+
+              public static void scan(Minecraft client) {
+                  if (client.getCurrentServer() != null) {
+                      serverIp = client.getCurrentServer().ip;
+                  }
+                  commands.clear();
+                  try {
+                      CommandDispatcher<SharedSuggestionProvider> dispatcher = client.getConnection().getCommands();
+                      if (dispatcher != null && dispatcher.getRoot() != null) {
+                          for (CommandNode<SharedSuggestionProvider> node : dispatcher.getRoot().getChildren()) {
+                              commands.add(node.getName());
+                          }
+                      }
+                  } catch (Exception ignored) {}
+
+                  ForceOpProber.startCapture();
+                  client.getConnection().sendCommand("plugins");
+                  client.getConnection().sendCommand("version");
+              }
+
+              public static void ingest(String message) {
+                  String lower = message.toLowerCase();
+                  if (lower.contains("server version") || lower.contains("this server is running")) {
+                      version = message;
+                  }
+                  if (lower.contains("plugins") || message.contains("§")) {
+                      String stripped = message.replaceAll("§.", "").replaceAll("[\\[\\]]", "");
+                      for (String token : stripped.split("[, ]")) {
+                          String t = token.trim();
+                          if (t.length() > 2 && t.matches("[A-Za-z0-9_-]+")) {
+                              if (!plugins.contains(t)) plugins.add(t);
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/DupeDB.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.network.chat.Component;
+
+          import java.net.URI;
+          import java.net.URLEncoder;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.concurrent.CompletableFuture;
+
+          public class DupeDB {
+              public record Exploit(String id, String name, String plugin, String status, String versions) {}
+
+              public static CompletableFuture<List<Exploit>> search(String ip) {
+                  HttpClient client = HttpClient.newHttpClient();
+                  String url = "https://dupedb.net/api/public/exploits?edition=java&platform=multiplayer&serverIp="
+                          + URLEncoder.encode(ip, StandardCharsets.UTF_8);
+                  HttpRequest req = HttpRequest.newBuilder()
+                          .uri(URI.create(url))
+                          .header("User-Agent", "DupeHunter/1.0")
+                          .GET().build();
+
+                  return client.sendAsync(req, HttpResponse.BodyHandlers.ofString())
+                          .thenApply(r -> parse(r.body()))
+                          .exceptionally(e -> List.of());
+              }
+
+              private static List<Exploit> parse(String body) {
+                  List<Exploit> out = new ArrayList<>();
+                  try {
+                      JsonElement root = JsonParser.parseString(body);
+                      JsonArray arr;
+                      if (root.isJsonArray()) arr = root.getAsJsonArray();
+                      else if (root.isJsonObject() && root.getAsJsonObject().has("exploits"))
+                          arr = root.getAsJsonObject().getAsJsonArray("exploits");
+                      else return out;
+
+                      for (JsonElement el : arr) {
+                          if (!el.isJsonObject()) continue;
+                          JsonObject o = el.getAsJsonObject();
+                          out.add(new Exploit(
+                                  str(o, "id"), str(o, "name"), str(o, "plugin"),
+                                  str(o, "status"), str(o, "versions")
+                          ));
+                      }
+                  } catch (Exception ignored) {}
+                  return out;
+              }
+
+              private static String str(JsonObject o, String k) {
+                  return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : "";
+              }
+
+              public static void report(Minecraft client, List<Exploit> exploits) {
+                  client.execute(() -> {
+                      if (client.player == null) return;
+                      if (exploits.isEmpty()) {
+                          client.player.displayClientMessage(Component.literal("§e[DupeHunter] §7DupeDB: no public exploits."), false);
+                          return;
+                      }
+                      client.player.displayClientMessage(Component.literal("§e[DupeHunter] §aDupeDB matches: §f" + exploits.size()), false);
+                      for (int i = 0; i < Math.min(exploits.size(), 8); i++) {
+                          Exploit e = exploits.get(i);
+                          client.player.displayClientMessage(Component.literal(
+                                  "§7- §b" + e.name() + " §7[" + e.plugin() + "] §8" + e.status() + " §7" + e.versions()), false);
+                      }
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/DesyncProber.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+          import net.minecraft.client.player.LocalPlayer;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.network.protocol.Packet;
+          import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.phys.BlockHitResult;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          public class DesyncProber {
+              public enum ProbeType { CONTAINER_DESYNC, DOUBLE_CONFIRM, USE_BURST, PACKET_REPLAY, SWAP_OFFHAND }
+              public record ProbeResult(String name, boolean flagged, String detail) {}
+
+              public static final List<ProbeResult> results = new ArrayList<>();
+              public static final List<Packet<?>> captured = new ArrayList<>();
+              public static boolean dropClose;
+              public static int burstRemaining;
+              private static boolean busy;
+              private static ProbeType running;
+              private static Map<Item, Integer> before = new HashMap<>();
+              private static int sequence;
+
+              public static boolean isBusy() { return busy; }
+
+              public static void run(ProbeType type, Minecraft client) {
+                  if (busy) return;
+                  busy = true;
+                  running = type;
+                  before = snapshot(client);
+                  switch (type) {
+                      case CONTAINER_DESYNC -> scheduleContainerDesync(client);
+                      case DOUBLE_CONFIRM -> scheduleDoubleConfirm(client);
+                      case USE_BURST -> scheduleUseBurst(client);
+                      case PACKET_REPLAY -> schedulePacketReplay(client);
+                      case SWAP_OFFHAND -> scheduleSwapOffhand(client);
+                  }
+              }
+
+              private static void scheduleContainerDesync(Minecraft client) {
+                  if (!(client.screen instanceof AbstractContainerScreen<?> screen)) {
+                      finish("container_desync", false, "no container screen open");
+                      return;
+                  }
+                  int id = screen.getMenu().containerId;
+                  client.gameMode.handleInventoryMouseClick(id, 0, 0, ClickType.QUICK_MOVE, client.player);
+                  Ticker.schedule(() -> {
+                      dropClose = true;
+                      client.setScreen(null);
+                  }, 1);
+                  Ticker.schedule(() -> dropClose = false, 6);
+                  Ticker.schedule(() -> finish("container_desync", hasGain(client), "close-without-packet"), Config.get().waitAfterProbeTicks);
+              }
+
+              private static void scheduleDoubleConfirm(Minecraft client) {
+                  if (!(client.screen instanceof AbstractContainerScreen<?> screen)) {
+                      finish("double_confirm", false, "no container screen open");
+                      return;
+                  }
+                  int id = screen.getMenu().containerId;
+                  int slot = Config.get().confirmSlot;
+                  client.gameMode.handleInventoryMouseClick(id, slot, 0, ClickType.PICKUP, client.player);
+                  Ticker.schedule(() -> {
+                      if (client.screen instanceof AbstractContainerScreen<?> s2) {
+                          client.gameMode.handleInventoryMouseClick(s2.getMenu().containerId, slot, 0, ClickType.PICKUP, client.player);
+                      }
+                  }, Config.get().clickGapTicks);
+                  Ticker.schedule(() -> finish("double_confirm", hasGain(client), "gap=" + Config.get().clickGapTicks + "t"), Config.get().waitAfterProbeTicks);
+              }
+
+              private static void scheduleUseBurst(Minecraft client) {
+                  if (!(client.hitResult instanceof BlockHitResult hit)) {
+                      finish("use_burst", false, "not looking at a block");
+                      return;
+                  }
+                  burstRemaining = Config.get().burstCount;
+                  client.getConnection().send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hit, sequence++));
+                  Ticker.schedule(() -> finish("use_burst", hasGain(client), "n=" + Config.get().burstCount), Config.get().waitAfterProbeTicks);
+              }
+
+              private static void schedulePacketReplay(Minecraft client) {
+                  Packet<?> last = null;
+                  for (int i = captured.size() - 1; i >= 0; i--) {
+                      if (captured.get(i) instanceof net.minecraft.network.protocol.game.ServerboundContainerClickPacket) {
+                          last = captured.get(i);
+                          break;
+                      }
+                  }
+                  if (last == null) {
+                      finish("packet_replay", false, "no captured click packet");
+                      return;
+                  }
+                  var conn = client.getConnection().getConnection();
+                  for (int i = 0; i < Config.get().burstCount; i++) conn.send(last, null);
+                  Ticker.schedule(() -> finish("packet_replay", hasGain(client), "n=" + Config.get().burstCount), Config.get().waitAfterProbeTicks);
+              }
+
+              private static void scheduleSwapOffhand(Minecraft client) {
+                  if (!(client.screen instanceof AbstractContainerScreen<?> screen)) {
+                      finish("swap_offhand", false, "no container screen open");
+                      return;
+                  }
+                  client.gameMode.handleInventoryMouseClick(screen.getMenu().containerId, 0, 40, ClickType.SWAP, client.player);
+                  Ticker.schedule(() -> finish("swap_offhand", hasGain(client), "button=40"), Config.get().waitAfterProbeTicks);
+              }
+
+              private static Map<Item, Integer> snapshot(Minecraft client) {
+                  Map<Item, Integer> map = new HashMap<>();
+                  LocalPlayer p = client.player;
+                  if (p == null) return map;
+                  for (int i = 0; i < p.getInventory().getContainerSize(); i++) {
+                      ItemStack s = p.getInventory().getItem(i);
+                      if (!s.isEmpty()) map.merge(s.getItem(), s.getCount(), Integer::sum);
+                  }
+                  return map;
+              }
+
+              private static boolean hasGain(Minecraft client) {
+                  Map<Item, Integer> after = snapshot(client);
+                  int gain = 0;
+                  for (var e : after.entrySet()) {
+                      int b = before.getOrDefault(e.getKey(), 0);
+                      if (e.getValue() > b) gain += e.getValue() - b;
+                  }
+                  return gain > 0;
+              }
+
+              private static void finish(String name, boolean flagged, String detail) {
+                  results.add(new ProbeResult(name, flagged, detail));
+                  busy = false;
+                  Minecraft client = Minecraft.getInstance();
+                  if (client.player != null) {
+                      client.player.displayClientMessage(
+                              Component.literal("§e[DupeHunter] §f" + name + " " + (flagged ? "§aFLAGGED" : "§7clean") + " §8" + detail), false);
+                  }
+                  if (flagged && Config.get().autoLoop) {
+                      AutoRunner.start(running);
+                  }
+              }
+
+              public static void clear() {
+                  results.clear();
+                  captured.clear();
+                  dropClose = false;
+                  burstRemaining = 0;
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/ForceOpProber.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.network.chat.Component;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class ForceOpProber {
+              public static boolean capturing;
+              public static final List<String> captured = new ArrayList<>();
+              public static final List<String> findings = new ArrayList<>();
+
+              public static void startCapture() {
+                  capturing = true;
+                  captured.clear();
+              }
+
+              public static void capture(String message) {
+                  if (!capturing || captured.size() > 300) return;
+                  captured.add(message);
+                  ServerFingerprint.ingest(message);
+              }
+
+              public static void probe(Minecraft client) {
+                  startCapture();
+                  client.getConnection().sendCommand("plugins");
+                  client.getConnection().sendCommand("version");
+                  client.getConnection().sendCommand("op");
+                  client.getConnection().sendCommand("execute");
+                  client.getConnection().sendCommand("function");
+                  client.getConnection().sendCommand("team");
+                  Ticker.schedule(ForceOpProber::analyze, 40);
+              }
+
+              private static void analyze() {
+                  capturing = false;
+                  findings.clear();
+                  boolean creative = Minecraft.getInstance().player != null
+                          && Minecraft.getInstance().player.getAbilities().instabuild;
+                  boolean hasOpLevel = Minecraft.getInstance().player != null
+                          && Minecraft.getInstance().player.hasPermissions(2);
+                  findings.add("creative=" + creative + " opLevel>=2=" + hasOpLevel);
+
+                  for (String m : captured) {
+                      String lower = m.toLowerCase();
+                      if (lower.contains("unknown command") || lower.contains("unknown or incomplete command")) {
+                          findings.add("CMD_MISSING: " + trim(m));
+                      } else if (lower.contains("do not have permission") || lower.contains("permission denied")
+                              || lower.contains("you cannot") || lower.contains("insufficient permission")) {
+                          findings.add("PERM_DENIED: " + trim(m));
+                      } else if (lower.contains("usage:") || lower.contains("correct usage")) {
+                          findings.add("CMD_EXISTS: " + trim(m));
+                      }
+                      if (lower.contains("plugins") && (lower.contains("server plugins") || m.contains("§"))) {
+                          findings.add("PLUGIN_LIST: " + trim(m));
+                      }
+                  }
+
+                  Minecraft client = Minecraft.getInstance();
+                  if (client.player != null) {
+                      client.player.displayClientMessage(Component.literal("§e[DupeHunter] §aForceOP surface findings:"), false);
+                      for (String f : findings) {
+                          client.player.displayClientMessage(Component.literal("§7- §f" + f), false);
+                      }
+                  }
+              }
+
+              private static String trim(String s) {
+                  String t = s.replaceAll("§.", "").replaceAll("\\s+", " ").trim();
+                  return t.length() > 120 ? t.substring(0, 120) + "..." : t;
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/AutoRunner.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import net.minecraft.client.Minecraft;
+
+          public class AutoRunner {
+              private static boolean active;
+              private static int cycles;
+              private static int cooldown;
+              private static DesyncProber.ProbeType type;
+
+              public static void start(DesyncProber.ProbeType t) {
+                  active = true;
+                  cycles = 0;
+                  cooldown = 0;
+                  type = t;
+                  Minecraft client = Minecraft.getInstance();
+                  if (client.player != null) {
+                      client.player.displayClientMessage(
+                              net.minecraft.network.chat.Component.literal("§e[DupeHunter] §aAuto-loop armed for " + t), false);
+                  }
+              }
+
+              public static void stop() {
+                  active = false;
+                  Minecraft client = Minecraft.getInstance();
+                  if (client.player != null) {
+                      client.player.displayClientMessage(
+                              net.minecraft.network.chat.Component.literal("§e[DupeHunter] §cAuto-loop stopped after " + cycles + " cycles"), false);
+                  }
+              }
+
+              public static void tick(Minecraft client) {
+                  if (!active) return;
+                  if (cooldown > 0) { cooldown--; return; }
+                  if (cycles >= Config.get().maxAutoCycles) { stop(); return; }
+                  if (DesyncProber.isBusy()) return;
+                  DesyncProber.run(type, client);
+                  cycles++;
+                  cooldown = Config.get().autoCycleDelayTicks;
+              }
+
+              public static boolean isActive() { return active; }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/mixin/ConnectionMixin.java <<'EOF'
+          package com.abyss.dupehunter.mixin;
+
+          import com.abyss.dupehunter.DesyncProber;
+          import net.minecraft.network.Connection;
+          import net.minecraft.network.PacketSendListener;
+          import net.minecraft.network.protocol.Packet;
+          import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
+          import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Connection.class)
+          public class ConnectionMixin {
+              @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lnet/minecraft/network/PacketSendListener;)V",
+                      at = @At("HEAD"), cancellable = true)
+              private void onSend(Packet<?> packet, PacketSendListener listener, CallbackInfo ci) {
+                  if (DesyncProber.dropClose && packet instanceof ServerboundContainerClosePacket) {
+                      ci.cancel();
+                      return;
+                  }
+                  if (DesyncProber.captured.size() < 500) {
+                      DesyncProber.captured.add(packet);
+                  }
+                  if (DesyncProber.burstRemaining > 0 && packet instanceof ServerboundUseItemOnPacket use) {
+                      ci.cancel();
+                      int n = DesyncProber.burstRemaining;
+                      DesyncProber.burstRemaining = 0;
+                      Connection self = (Connection) (Object) this;
+                      for (int i = 0; i < n; i++) {
+                          self.send(use, listener);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/mixin/ClientPacketListenerMixin.java <<'EOF'
+          package com.abyss.dupehunter.mixin;
+
+          import com.abyss.dupehunter.ForceOpProber;
+          import net.minecraft.client.multiplayer.ClientPacketListener;
+          import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientPacketListener.class)
+          public class ClientPacketListenerMixin {
+              @Inject(method = "handleSystemChat(Lnet/minecraft/network/protocol/game/ClientboundSystemChatPacket;)V",
+                      at = @At("HEAD"))
+              private void onSystemChat(ClientboundSystemChatPacket packet, CallbackInfo ci) {
+                  ForceOpProber.capture(packet.content().getString());
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/abyss/dupehunter/DupeHunterClient.java <<'EOF'
+          package com.abyss.dupehunter;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.ResourceLocation;
+          import org.lwjgl.glfw.GLFW;
+
+          public class DupeHunterClient implements ClientModInitializer {
+              private static final KeyMapping.Category CATEGORY =
+                      KeyMapping.Category.register(ResourceLocation.fromNamespaceAndPath("dupehunter", "main"));
+
+              private static KeyMapping scanKey, probeKey, forceKey, autoKey, reportKey, stopKey;
+
+              @Override
+              public void onInitializeClient() {
+                  Config.load();
+                  scanKey = bind("key.dupehunter.scan", GLFW.GLFW_KEY_G);
+                  probeKey = bind("key.dupehunter.probe", GLFW.GLFW_KEY_H);
+                  forceKey = bind("key.dupehunter.forceop", GLFW.GLFW_KEY_J);
+                  autoKey = bind("key.dupehunter.auto", GLFW.GLFW_KEY_K);
+                  reportKey = bind("key.dupehunter.report", GLFW.GLFW_KEY_L);
+                  stopKey = bind("key.dupehunter.stop", GLFW.GLFW_KEY_O);
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      Ticker.tick();
+                      AutoRunner.tick(client);
+                      while (scanKey.consumeClick()) fullScan(client);
+                      while (probeKey.consumeClick()) runProbes(client);
+                      while (forceKey.consumeClick()) ForceOpProber.probe(client);
+                      while (autoKey.consumeClick()) {
+                          Config.get().autoLoop = !Config.get().autoLoop;
+                          Config.save();
+                          msg(client, "Auto-loop " + (Config.get().autoLoop ? "§aON" : "§cOFF"));
+                      }
+                      while (reportKey.consumeClick()) dumpReport(client);
+                      while (stopKey.consumeClick()) {
+                          AutoRunner.stop();
+                          Ticker.clear();
+                      }
+                  });
+              }
+
+              private static KeyMapping bind(String name, int key) {
+                  return KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          name, InputConstants.Type.KEYSYM, key, CATEGORY));
+              }
+
+              private static void fullScan(Minecraft client) {
+                  msg(client, "§e[DupeHunter] §7Fingerprinting server...");
+                  ServerFingerprint.scan(client);
+                  Ticker.schedule(() -> {
+                      msg(client, "§e[DupeHunter] §7Plugins: §f" + String.join(", ", ServerFingerprint.plugins));
+                      msg(client, "§e[DupeHunter] §7Commands: §f" + ServerFingerprint.commands.size());
+                      DupeDB.search(ServerFingerprint.serverIp).thenAccept(list -> DupeDB.report(client, list));
+                  }, 40);
+              }
+
+              private static void runProbes(Minecraft client) {
+                  DesyncProber.clear();
+                  for (DesyncProber.ProbeType t : DesyncProber.ProbeType.values()) {
+                      DesyncProber.run(t, client);
+                  }
+              }
+
+              private static void dumpReport(Minecraft client) {
+                  if (DesyncProber.results.isEmpty()) {
+                      msg(client, "§7No probe results yet.");
+                      return;
+                  }
+                  for (DesyncProber.ProbeResult r : DesyncProber.results) {
+                      msg(client, (r.flagged() ? "§a" : "§7") + r.name() + " → " + r.detail());
+                  }
+              }
+
+              private static void msg(Minecraft client, String text) {
+                  if (client.player != null) {
+                      client.player.displayClientMessage(Component.literal(text), false);
+                  }
+              }
+          }
+          EOF
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
