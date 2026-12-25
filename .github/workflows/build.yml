@@ -11,24 +11,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Write Clean Source Tree
+      - name: Resolve Fabric Versions
         run: |
-          set -euo pipefail
-          rm -rf src/main/java src/main/resources/src
+          set -e
+          MC="1.21.11"
+          LOADER=$(curl -sf "https://meta.fabricmc.net/v2/versions/loader/$MC" | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['loader']['version'])")
+          FAPI=$(curl -sf "https://api.modrinth.com/v2/project/P7dR8mSH/version?game_versions=%5B%22$MC%22%5D&loaders=%5B%22fabric%22%5D" | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['version_number'])")
+          LOOM=$(curl -sf "https://maven.fabricmc.net/net/fabricmc/fabric-loom/maven-metadata.xml" | python3 -c "import sys,re; s=sys.stdin.read(); vs=re.findall(r'<version>([^<]+)</version>', s); print(vs[-1])")
+          echo "MC=$MC" >> $GITHUB_ENV
+          echo "LOADER=$LOADER" >> $GITHUB_ENV
+          echo "FAPI=$FAPI" >> $GITHUB_ENV
+          echo "LOOM=$LOOM" >> $GITHUB_ENV
+          echo "Resolved: MC=$MC LOADER=$LOADER FAPI=$FAPI LOOM=$LOOM"
 
+      - name: Write Source Tree
+        run: |
+          set -e
+          rm -rf src/main/java src/main/resources/src
           mkdir -p src/main/java/com/abyss/dupehunter/mixin
           mkdir -p src/main/resources/assets/dupehunter/lang
 
-          cat > gradle.properties <<'EOF'
+          cat > gradle.properties <<EOF
           org.gradle.jvmargs=-Xmx2G
           org.gradle.parallel=true
-          minecraft_version=1.21.11
-          loader_version=0.19.3
-          loom_version=1.17.19
+          minecraft_version=$MC
+          loader_version=$LOADER
+          loom_version=$LOOM
           mod_version=1.0.0
           maven_group=com.abyss.dupehunter
           archives_base_name=dupehunter
-          fabric_version=0.141.6+1.21.11
+          fabric_version=$FAPI
           EOF
 
           cat > settings.gradle <<'EOF'
@@ -44,7 +56,7 @@ jobs:
 
           cat > build.gradle <<'EOF'
           plugins {
-              id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+              id 'fabric-loom' version "${loom_version}"
           }
 
           version = project.mod_version
@@ -84,7 +96,7 @@ jobs:
             },
             "mixins": ["dupehunter.mixins.json"],
             "depends": {
-              "fabricloader": ">=0.19.0",
+              "fabricloader": ">=0.16.0",
               "minecraft": "~1.21.11",
               "fabric-api": "*"
             }
@@ -755,7 +767,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 9.5.1
+          gradle-version: 8.14
 
       - name: Build
         run: gradle build --no-daemon --stacktrace
