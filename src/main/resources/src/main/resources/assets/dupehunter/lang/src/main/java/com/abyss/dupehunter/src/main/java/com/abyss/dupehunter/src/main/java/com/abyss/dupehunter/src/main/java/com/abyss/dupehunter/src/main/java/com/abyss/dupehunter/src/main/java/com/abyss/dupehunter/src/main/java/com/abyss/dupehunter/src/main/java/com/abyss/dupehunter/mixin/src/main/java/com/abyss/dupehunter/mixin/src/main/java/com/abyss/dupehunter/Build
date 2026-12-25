@@ -1,0 +1,6 @@
+git init
+git add .
+git commit -m "DupeHunter: Fabric 1.21.11 dupe scanner and desync prober"
+git branch -M main
+git remote add origin https://github.com/<you>/dupehunter.git
+git push -u origin main
