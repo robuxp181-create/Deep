@@ -5,5 +5,5 @@
   "key.dupehunter.auto": "Toggle Auto-Loop",
   "key.dupehunter.report": "Dump Report",
   "key.dupehunter.stop": "Stop",
-  "category.dupehunter": "DupeHunter"
+  "key.category.dupehunter.main": "DupeHunter"
 }
