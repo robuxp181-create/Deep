@@ -7,9 +7,15 @@ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
 import org.lwjgl.glfw.GLFW;
 
 public class DupeHunterClient implements ClientModInitializer {
+    private static final KeyMapping.Category CATEGORY =
+            KeyMapping.Category.register(
+                    ResourceLocation.fromNamespaceAndPath("dupehunter", "main")
+            );
+
     private static KeyMapping scanKey, probeKey, forceKey, autoKey, reportKey, stopKey;
 
     @Override
@@ -45,7 +51,7 @@ public class DupeHunterClient implements ClientModInitializer {
 
     private static KeyMapping bind(String name, int key) {
         return KeyBindingHelper.registerKeyBinding(new KeyMapping(
-                name, InputConstants.Type.KEYSYM, key, "category.dupehunter"));
+                name, InputConstants.Type.KEYSYM, key, CATEGORY));
     }
 
     private static void fullScan(Minecraft client) {
