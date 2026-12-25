@@ -1,0 +1,22 @@
+
+---
+
+### `src/main/resources/fabric.mod.json`
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "dupehunter",
+  "version": "${version}",
+  "name": "DupeHunter",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.abyss.dupehunter.DupeHunterClient"]
+  },
+  "mixins": ["dupehunter.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.11",
+    "fabric-api": "*"
+  }
+}
